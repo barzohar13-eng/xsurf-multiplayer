@@ -117,8 +117,10 @@ setInterval(()=>{const now=Date.now();
 setInterval(()=>{const now=Date.now();for(const c of clients.values())if(c.conn){if(now-c.conn.last>45000)c.conn.close();else c.conn.raw(Buffer.from([0x89,0]))}},20000);
 /* ---------------- HTTP: the game and the socket ---------------- */
 const TYPES={'.html':'text/html; charset=utf-8','.js':'text/javascript','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.css':'text/css','.ico':'image/x-icon'};
+/* the game: public/index.html, or any XSURF*.html put in public/ or next to server.js */
+function gameFile(){for(const d of[PUB,ROOT]){try{const l=fs.readdirSync(d).filter(f=>/\.html?$/i.test(f));const f=l.includes('index.html')?'index.html':l.find(f=>/xsurf/i.test(f));if(f)return path.join(d,f)}catch(e){}}return''}
 const srv=http.createServer((q,s)=>{let u=decodeURIComponent((q.url||'/').split('?')[0]);if(u=='/health'){s.writeHead(200,{'content-type':'application/json','access-control-allow-origin':'*','cache-control':'no-store'});s.end(JSON.stringify({ok:true,ver:VER,rooms:rooms.size,online:[...clients.values()].filter(c=>c.conn).length}));return}
- if(u=='/')u='/index.html';const f=path.normalize(path.join(PUB,u));if(!f.startsWith(PUB)){s.writeHead(403);s.end();return}
+ if(u=='/'){const g=gameFile();if(g){s.writeHead(200,{'content-type':TYPES['.html'],'cache-control':'no-cache'});fs.createReadStream(g).pipe(s);return}u='/index.html'}const f=path.normalize(path.join(PUB,u));if(!f.startsWith(PUB)){s.writeHead(403);s.end();return}
  fs.readFile(f,(e,b)=>{if(e){if(u=='/index.html'){const g=process.env.GAME_URL;if(g&&/^https?:\/\//.test(g)){s.writeHead(302,{location:g});s.end();return}
    s.writeHead(200,{'content-type':'text/html; charset=utf-8'});s.end('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>XSURF multiplayer</title><body style="font:16px system-ui;background:#06202c;color:#dff;padding:24px"><h2>🌊 XSURF multiplayer server is running</h2><p>Players online: '+[...clients.values()].filter(c=>c.conn).length+' · Rooms: '+rooms.size+'</p><p>Open the game and press 🌐 MULTIPLAYER.</p>');return}
   s.writeHead(404);s.end('not found');return}s.writeHead(200,{'content-type':TYPES[path.extname(f)]||'application/octet-stream','cache-control':'no-cache'});s.end(b)})});
