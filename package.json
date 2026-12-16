@@ -1,0 +1,10 @@
+{
+  "name": "xsurf-multiplayer",
+  "version": "1.0.0",
+  "description": "XSURF 360 real-time multiplayer server (WebSocket rooms). No dependencies.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}

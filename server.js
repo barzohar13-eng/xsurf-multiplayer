@@ -1,0 +1,137 @@
+/* XSURF 360 multiplayer server — Node.js 18+, no packages needed.
+   One process runs the real-time WebSocket endpoint (/ws) and /health; if public/index.html is there it serves the game too.
+   Rooms (public / private, 5-letter codes), up to 12 players each, four modes: free ride, race, trick battle,
+   surf competition. Players send their state ~12 times a second; the server relays the latest state of everyone in
+   the room 15 times a second, runs the race / battle / heat clocks, validates checkpoints and scores, keeps a
+   rating and win counts per player (data/players.json) and logs reports (data/reports.log).
+   Communication is preset only: message ids and emote ids — there is no free text anywhere.
+   Run:  node server.js        (PORT env var, default 8080)                                                    */
+'use strict';
+const http=require('http'),crypto=require('crypto'),fs=require('fs'),path=require('path');
+const PORT=+process.env.PORT||8080,ROOT=__dirname,PUB=path.join(ROOT,'public'),DATA=path.join(ROOT,'data');
+try{fs.mkdirSync(DATA,{recursive:true})}catch(e){}
+const MAXP=12,TICK=1000/15,KEEP=60000,VER=1;
+const MODES=['free','race','trick','surf'];
+const QUICK=16,EMOTES=10;        /* number of preset messages / emotes the client knows */
+/* ---------------- players' profiles: rating and wins (persisted) ---------------- */
+let DB={};try{DB=JSON.parse(fs.readFileSync(path.join(DATA,'players.json'),'utf8'))}catch(e){}
+let dirty=false;setInterval(()=>{if(!dirty)return;dirty=false;fs.writeFile(path.join(DATA,'players.json'),JSON.stringify(DB),()=>{})},10000);
+function prof(pid,name){let p=DB[pid];if(!p)p=DB[pid]={name,rating:1000,races:0,raceWins:0,battles:0,battleWins:0,heats:0,heatWins:0,best:0};p.name=name;return p}
+function top(n){return Object.entries(DB).map(([id,p])=>({name:p.name,rating:Math.round(p.rating),wins:p.raceWins+p.battleWins+p.heatWins})).sort((a,b)=>b.rating-a.rating).slice(0,n)}
+/* results of a race / battle / heat: wins and an Elo-style rating update between every pair */
+function rate(order,kind){const ps=order.map(c=>prof(c.pid,c.name));ps.forEach((p,i)=>{p[kind+'s']=(p[kind+'s']||0)+1;if(i==0&&order.length>1)p[kind+'Wins']=(p[kind+'Wins']||0)+1});
+ const d=new Array(ps.length).fill(0);for(let i=0;i<ps.length;i++)for(let j=i+1;j<ps.length;j++){const e=1/(1+Math.pow(10,(ps[j].rating-ps[i].rating)/400)),k=24/Math.max(1,ps.length-1);d[i]+=k*(1-e);d[j]-=k*(1-e)}
+ ps.forEach((p,i)=>p.rating+=d[i]);dirty=true;return ps.map((p,i)=>Math.round(d[i]))}
+/* ---------------- names: printable, short, and a small blocklist ---------------- */
+const BAD=['fuck','shit','bitch','cunt','nigg','fag','whore','slut','dick','pussy','זונה','שרמוטה','מניאק','קוקסינל','בן זונה'];
+function cleanName(s){s=String(s||'').replace(/[\u0000-\u001f\u007f<>&"'\x60\\]/g,'').replace(/\s+/g,' ').trim().slice(0,16);const l=s.toLowerCase();if(!s||BAD.some(b=>l.includes(b)))s='Surfer'+(100+Math.floor(Math.random()*900));return s}
+/* ---------------- WebSocket (RFC 6455) without packages ---------------- */
+function accept(key){return crypto.createHash('sha1').update(key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')}
+function frame(str){const b=Buffer.from(str),n=b.length;let h;if(n<126){h=Buffer.from([0x81,n])}else if(n<65536){h=Buffer.alloc(4);h[0]=0x81;h[1]=126;h.writeUInt16BE(n,2)}else{h=Buffer.alloc(10);h[0]=0x81;h[1]=127;h.writeBigUInt64BE(BigInt(n),2)}return Buffer.concat([h,b])}
+class Conn{constructor(sock){this.s=sock;this.buf=Buffer.alloc(0);this.frag=null;this.open=true;this.onmsg=null;this.onclose=null;this.last=Date.now();
+  sock.on('data',d=>this.data(d));sock.on('close',()=>this.end());sock.on('error',()=>this.end());sock.setNoDelay(true)}
+ data(d){this.buf=Buffer.concat([this.buf,d]);if(this.buf.length>1<<20){this.close();return}
+  while(this.buf.length>=2){const b0=this.buf[0],b1=this.buf[1],op=b0&15,fin=b0&128,mask=b1&128;let len=b1&127,o=2;
+   if(len==126){if(this.buf.length<4)return;len=this.buf.readUInt16BE(2);o=4}else if(len==127){if(this.buf.length<10)return;len=Number(this.buf.readBigUInt64BE(2));o=10}
+   if(len>65536){this.close();return}if(!mask){this.close();return}if(this.buf.length<o+4+len)return;const k=this.buf.slice(o,o+4),p=Buffer.from(this.buf.slice(o+4,o+4+len));this.buf=this.buf.slice(o+4+len);
+   for(let i=0;i<p.length;i++)p[i]^=k[i&3];this.last=Date.now();
+   if(op==8){this.close();return}if(op==9){this.raw(Buffer.concat([Buffer.from([0x8a,p.length]),p]));continue}if(op==10)continue;
+   if(op==1||op==2){if(fin){this.onmsg&&this.onmsg(p.toString())}else this.frag=[p]}else if(op==0&&this.frag){this.frag.push(p);if(fin){const m=Buffer.concat(this.frag).toString();this.frag=null;this.onmsg&&this.onmsg(m)}}}}
+ raw(b){if(this.open)try{this.s.write(b)}catch(e){}}
+ send(o){if(this.open)this.raw(frame(typeof o=='string'?o:JSON.stringify(o)))}
+ close(){if(this.open){try{this.s.write(Buffer.from([0x88,0]))}catch(e){}try{this.s.end()}catch(e){}}this.end()}
+ end(){if(!this.open)return;this.open=false;try{this.s.destroy()}catch(e){}this.onclose&&this.onclose()}}
+/* ---------------- rooms ---------------- */
+const rooms=new Map(),clients=new Map();let seq=1;
+const AL='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function code(){let c;do{c='';for(let i=0;i<5;i++)c+=AL[Math.floor(Math.random()*AL.length)]}while(rooms.has(c));return c}
+function roomInfo(r){return{code:r.code,name:r.name,mode:r.mode,n:[...r.players.values()].filter(p=>p.conn).length,max:MAXP,pub:r.pub,host:r.host&&r.players.get(r.host)?r.players.get(r.host).name:'',game:r.game?r.game.ph:'idle',area:r.area}}
+function publicList(){return[...rooms.values()].filter(r=>r.pub&&roomInfo(r).n>0).map(roomInfo).sort((a,b)=>b.n-a.n).slice(0,40)}
+function pubPlayer(c){return{id:c.id,name:c.name,look:c.look,sport:c.sport,gear:c.gear,stats:c.stats,rating:Math.round(prof(c.pid,c.name).rating),away:!c.conn}}
+function bcast(r,o,except){const s=JSON.stringify(o);for(const c of r.players.values())if(c.conn&&c!==except&&!(o.from&&c.blocked.has(o.from)))c.conn.send(s)}
+function newRoom(o,c){const r={code:code(),name:cleanName(o.name||c.name+"'s room"),mode:MODES.includes(o.mode)?o.mode:'free',pub:!!o.pub,players:new Map(),host:null,game:null,area:String(o.area||'').slice(0,12),empty:0};rooms.set(r.code,r);return r}
+function join(r,c){if(r.players.get(c.id)===c){/* back after a dropped connection: same place, the others just see them return */c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),back:1});bcast(r,{t:'pu',p:pubPlayer(c)},c);return}
+ if([...r.players.values()].filter(p=>p.conn).length>=MAXP&&!r.players.has(c.id))return c.conn.send({t:'err',e:'full'});
+ leave(c,true);c.room=r;r.players.set(c.id,c);if(!r.host||!r.players.has(r.host))r.host=c.id;r.empty=0;
+ c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10)});
+ bcast(r,{t:'pj',p:pubPlayer(c)},c)}
+function leave(c,quiet){const r=c.room;if(!r)return;r.players.delete(c.id);c.room=null;
+ if(r.game&&r.game.st)delete r.game.st[c.id];
+ if(r.host==c.id){const nx=[...r.players.values()].find(p=>p.conn);r.host=nx?nx.id:null}
+ bcast(r,{t:'pl',id:c.id,host:r.host});if(!quiet&&r.players.size==0)r.empty=Date.now()}
+/* ---------------- games: race, trick battle, surf competition ---------------- */
+const DUR={race:600,trick:180,surf:240};
+function startGame(r,o){const active=[...r.players.values()].filter(p=>p.conn);if(!active.length)return;
+ const g={kind:r.mode,ph:'count',t0:Date.now()+5000,seed:Math.floor(Math.random()*1e9),dur:DUR[r.mode]||180,st:{}};
+ if(r.mode=='race'){/* the host's course: checkpoints sent by the host's game (validated: up to 12 points, finite) */const cp=Array.isArray(o.cp)?o.cp.slice(0,12).filter(q=>Array.isArray(q)&&q.length==3&&q.every(Number.isFinite)):[];if(cp.length<2)return r.host&&r.players.get(r.host).conn.send({t:'err',e:'course'});g.cp=cp;g.start=o.start}
+ for(const p of active)g.st[p.id]={name:p.name,sport:p.sport,cp:0,fin:0,pts:0,waves:[],last:0};r.game=g;bcast(r,{t:'game',g})}
+function gameTick(r){const g=r.game;if(!g)return;const now=Date.now();
+ if(g.ph=='count'&&now>=g.t0){g.ph='run';bcast(r,{t:'game',g})}
+ else if(g.ph=='run'){const allFin=g.kind=='race'&&Object.entries(g.st).every(([id,s])=>s.fin||!(r.players.get(+id)&&r.players.get(+id).conn));
+  /* once someone has finished, the others get 45 seconds to come in */
+  if(g.kind=='race'&&!g.cut&&Object.values(g.st).some(s=>s.fin)){g.cut=now+45000;bcast(r,{t:'game',g})}
+  if(now>g.t0+g.dur*1000||allFin||(g.cut&&now>g.cut))finish(r)}
+ else if(g.ph=='done'&&now>g.tEnd+20000){r.game=null;bcast(r,{t:'game',g:null})}}
+function finish(r){const g=r.game;g.ph='done';g.tEnd=Date.now();const ids=Object.keys(g.st);
+ const val=id=>{const s=g.st[id];if(g.kind=='race')return s.fin?-s.fin:(s.cp>0?-1e12+s.cp:-1e13);if(g.kind=='surf'){const w=s.waves.slice().sort((a,b)=>b-a);return(w[0]||0)+(w[1]||0)}return s.pts};
+ ids.sort((a,b)=>val(b)-val(a));g.res=ids.map(id=>({id:+id,name:g.st[id].name,v:g.kind=='race'?(g.st[id].fin?(g.st[id].fin-g.t0)/1000:null):Math.round(val(id)*10)/10,cp:g.st[id].cp}));
+ const order=ids.map(id=>r.players.get(+id)).filter(Boolean);if(order.length>1){const dr=rate(order,g.kind=='race'?'race':g.kind=='trick'?'battle':'heat');g.res.forEach((q,i)=>q.dr=dr[i]||0)}
+ bcast(r,{t:'game',g,top:top(10)})}
+/* ---------------- messages ---------------- */
+function onMsg(c,txt){let m;try{m=JSON.parse(txt)}catch(e){return}if(!m||typeof m!='object')return;
+ /* rate limit: 40 messages per second, more and the connection is dropped */
+ const t=Date.now();if(t-c.rw>1000){c.rw=t;c.rn=0}if(++c.rn>40){c.conn.close();return}
+ const r=c.room;
+ switch(m.t){
+  case 'st':if(r&&Array.isArray(m.s)&&m.s.length<160&&m.s.every(v=>typeof v=='number'&&isFinite(v)))c.st=m.s,c.stT=t,c.sport=typeof m.sp=='string'?m.sp.slice(0,8):c.sport;break;
+  case 'ping':c.conn.send({t:'pong',c:m.c,s:t});break;
+  case 'list':c.conn.send({t:'rooms',rooms:publicList(),top:top(10),online:clients.size});break;
+  case 'create':{const nr=newRoom(m,c);join(nr,c);break}
+  case 'join':{const q=rooms.get(String(m.code||'').toUpperCase().trim());if(!q)c.conn.send({t:'err',e:'noroom'});else join(q,c);break}
+  case 'quick':{let q=publicList().find(x=>x.mode=='free'&&x.n<MAXP);join(q?rooms.get(q.code):newRoom({mode:'free',pub:true,name:'Free ride'},c),c);break}
+  case 'leave':leave(c);c.conn.send({t:'left'});break;
+  case 'prof':c.name=cleanName(m.name);c.look=sanLook(m.look);c.gear=String(m.gear||'').slice(0,40);c.stats=sanStats(m.stats);if(r)bcast(r,{t:'pu',p:pubPlayer(c)});break;
+  case 'emote':if(r&&Number.isInteger(m.k)&&m.k>=0&&m.k<EMOTES)bcast(r,{t:'emote',from:c.id,k:m.k},null);break;
+  case 'msg':if(r&&Number.isInteger(m.k)&&m.k>=0&&m.k<QUICK)bcast(r,{t:'msg',from:c.id,k:m.k},null);break;
+  case 'ev':if(r&&typeof m.n=='string')bcast(r,{t:'ev',from:c.id,n:m.n.replace(/[<>&"'\x60\\]/g,'').slice(0,40),s:+m.s||0},c);
+   /* scores count in a running trick battle / surf heat */
+   if(r&&r.game&&r.game.ph=='run'){const s=r.game.st[c.id];if(s){const v=Math.max(0,Math.min(10,+m.s||0)),pts=Math.max(0,Math.min(1000,+m.p||0));if(r.game.kind=='trick')s.pts+=pts;if(r.game.kind=='surf'&&(m.w||m.k=='wave'))s.waves.push(v);bcast(r,{t:'score',id:c.id,pts:s.pts,waves:s.waves.slice().sort((a,b)=>b-a).slice(0,2)})}}break;
+  case 'cp':if(r&&r.game&&r.game.kind=='race'&&r.game.ph=='run'){const s=r.game.st[c.id];if(s&&!s.fin&&m.i===s.cp&&t-s.last>800){s.cp++;s.last=t;if(s.cp>=r.game.cp.length)s.fin=t;bcast(r,{t:'cp',id:c.id,cp:s.cp,fin:s.fin?(s.fin-r.game.t0)/1000:0})}}break;
+  case 'start':if(r&&r.host==c.id&&r.mode!='free'&&(!r.game||r.game.ph=='done'))startGame(r,m);break;
+  case 'stop':if(r&&r.host==c.id&&r.game){r.game=null;bcast(r,{t:'game',g:null})}break;
+  case 'mode':if(r&&r.host==c.id&&MODES.includes(m.mode)&&!r.game){r.mode=m.mode;bcast(r,{t:'room',room:roomInfo(r)})}break;
+  case 'block':if(Number.isInteger(m.id)){if(m.on)c.blocked.add(m.id);else c.blocked.delete(m.id)}break;
+  case 'report':if(Number.isInteger(m.id)){const o=r&&r.players.get(m.id);const line=JSON.stringify({t:new Date().toISOString(),room:r&&r.code,by:{id:c.id,name:c.name},who:{id:m.id,name:o&&o.name},why:String(m.why||'').slice(0,20)})+'\n';
+   fs.appendFile(path.join(DATA,'reports.log'),line,()=>{});console.log('REPORT',line.trim());c.conn.send({t:'reported'})}break;
+ }}
+function sanLook(l){const o={};if(l&&typeof l=='object')for(const k of['c1','c2','c3','sh','skin','hair','hairC','helmC'])if(typeof l[k]=='string'&&/^#?[0-9a-z]{1,12}$/i.test(l[k]))o[k]=l[k];if(l&&typeof l.helmet=='boolean')o.helmet=l.helmet;return o}
+function sanStats(s){const o={};if(s&&typeof s=='object')for(const k of['rides','tricks','best','wins','km'])if(Number.isFinite(+s[k]))o[k]=Math.max(0,Math.min(1e9,+s[k]));return o}
+/* ---------------- the relay: 15 times a second, everyone's latest state to everyone in the room ---------------- */
+setInterval(()=>{const now=Date.now();
+ for(const r of rooms.values()){gameTick(r);const S=[];for(const c of r.players.values())if(c.st&&now-c.stT<3000)S.push([c.id,c.st,c.sport]);
+  if(S.length){const msg=JSON.stringify({t:'S',ts:now,s:S});for(const c of r.players.values())if(c.conn)c.conn.send(msg)}
+  if(r.players.size==0&&r.empty&&now-r.empty>KEEP)rooms.delete(r.code)}
+ /* players who dropped: their place is kept for a minute for a reconnect */
+ for(const c of clients.values())if(!c.conn&&now-c.gone>KEEP){clients.delete(c.token);if(c.room){const r=c.room;leave(c);if(r.players.size==0)r.empty=now}}},TICK);
+/* idle connections: ping every 20 s, drop after 45 s of silence */
+setInterval(()=>{const now=Date.now();for(const c of clients.values())if(c.conn){if(now-c.conn.last>45000)c.conn.close();else c.conn.raw(Buffer.from([0x89,0]))}},20000);
+/* ---------------- HTTP: the game and the socket ---------------- */
+const TYPES={'.html':'text/html; charset=utf-8','.js':'text/javascript','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.css':'text/css','.ico':'image/x-icon'};
+const srv=http.createServer((q,s)=>{let u=decodeURIComponent((q.url||'/').split('?')[0]);if(u=='/health'){s.writeHead(200,{'content-type':'application/json','access-control-allow-origin':'*','cache-control':'no-store'});s.end(JSON.stringify({ok:true,ver:VER,rooms:rooms.size,online:[...clients.values()].filter(c=>c.conn).length}));return}
+ if(u=='/')u='/index.html';const f=path.normalize(path.join(PUB,u));if(!f.startsWith(PUB)){s.writeHead(403);s.end();return}
+ fs.readFile(f,(e,b)=>{if(e){if(u=='/index.html'){const g=process.env.GAME_URL;if(g&&/^https?:\/\//.test(g)){s.writeHead(302,{location:g});s.end();return}
+   s.writeHead(200,{'content-type':'text/html; charset=utf-8'});s.end('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>XSURF multiplayer</title><body style="font:16px system-ui;background:#06202c;color:#dff;padding:24px"><h2>🌊 XSURF multiplayer server is running</h2><p>Players online: '+[...clients.values()].filter(c=>c.conn).length+' · Rooms: '+rooms.size+'</p><p>Open the game and press 🌐 MULTIPLAYER.</p>');return}
+  s.writeHead(404);s.end('not found');return}s.writeHead(200,{'content-type':TYPES[path.extname(f)]||'application/octet-stream','cache-control':'no-cache'});s.end(b)})});
+srv.on('upgrade',(q,sock)=>{if(!(q.url||'').startsWith('/ws')||(q.headers.upgrade||'').toLowerCase()!='websocket'){sock.destroy();return}
+ const key=q.headers['sec-websocket-key'];if(!key){sock.destroy();return}
+ sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept(key)+'\r\n\r\n');
+ const conn=new Conn(sock);let c=null;
+ conn.onmsg=txt=>{if(c){onMsg(c,txt);return}
+  /* first message: hello {name, pid, token, look} — a known token resumes the same player in the same room */
+  let m;try{m=JSON.parse(txt)}catch(e){return conn.close()}if(!m||m.t!='hello')return conn.close();
+  const old=m.token&&clients.get(m.token);
+  if(old&&!old.conn){c=old;c.conn=conn;c.gone=0}else{const token=crypto.randomBytes(12).toString('hex');c={id:seq++,token,pid:String(m.pid||token).slice(0,40),name:cleanName(m.name),look:sanLook(m.look),gear:'',sport:'',stats:sanStats(m.stats),st:null,stT:0,room:null,conn,blocked:new Set(),rw:0,rn:0,gone:0};clients.set(token,c)}
+  conn.send({t:'welcome',id:c.id,token:c.token,ver:VER,resumed:!!old,room:c.room?c.room.code:null});
+  if(c.room)join(c.room,c);else if(m.room){const q=rooms.get(String(m.room).toUpperCase());if(q)join(q,c)}};
+ conn.onclose=()=>{if(!c)return;c.conn=null;c.gone=Date.now();if(c.room)bcast(c.room,{t:'pa',id:c.id})}});
+srv.listen(PORT,()=>console.log('XSURF multiplayer server on http://localhost:'+PORT+'  (game at /, socket at /ws)'));
