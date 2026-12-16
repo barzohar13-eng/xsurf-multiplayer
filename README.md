@@ -4,7 +4,8 @@
 אין בו חבילות חיצוניות – רק Node.js בגרסה 18 ומעלה.
 
 ## איך זה מחובר
-- השרת רץ ב-Render (שירות Web חינמי) מהמאגר הזה. כל שינוי שנשמר כאן (Commit) מעלה גרסה חדשה של השרת אוטומטית.
+- השרת רץ ב-Render (שירות Web חינמי, אזור Frankfurt) מהמאגר הזה: https://xsurf-multiplayer.onrender.com
+- אחרי שינוי בקוד השרת כאן: ב-Render ← xsurf-multiplayer ← Manual Deploy ← Deploy latest commit.
 - המשחק ב-Netlify מכיר את כתובת השרת מראש, כך שאין צורך להקליד כתובת.
 - `/health` מחזיר מצב: כמה שחקנים מחוברים וכמה חדרים פתוחים.
 
