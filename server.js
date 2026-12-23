@@ -5,12 +5,14 @@
    the room 15 times a second, runs the race / battle / heat clocks, validates checkpoints and scores, keeps a
    rating and win counts per player (data/players.json) and logs reports (data/reports.log).
    Communication is preset only: message ids and emote ids — there is no free text anywhere.
+   v2: each state can carry the rider's body pose (base64 bone data), profiles carry the full look and the exact gear
+   selection, and only states that changed since the last relay are sent on.
    Run:  node server.js        (PORT env var, default 8080)                                                    */
 'use strict';
 const http=require('http'),crypto=require('crypto'),fs=require('fs'),path=require('path');
 const PORT=+process.env.PORT||8080,ROOT=__dirname,PUB=path.join(ROOT,'public'),DATA=path.join(ROOT,'data');
 try{fs.mkdirSync(DATA,{recursive:true})}catch(e){}
-const MAXP=12,TICK=1000/15,KEEP=60000,VER=1;
+const MAXP=12,TICK=1000/15,KEEP=60000,VER=4;
 const MODES=['free','race','trick','surf'];
 const QUICK=16,EMOTES=10;        /* number of preset messages / emotes the client knows */
 /* ---------------- players' profiles: rating and wins (persisted) ---------------- */
@@ -47,13 +49,19 @@ const AL='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 function code(){let c;do{c='';for(let i=0;i<5;i++)c+=AL[Math.floor(Math.random()*AL.length)]}while(rooms.has(c));return c}
 function roomInfo(r){return{code:r.code,name:r.name,mode:r.mode,n:[...r.players.values()].filter(p=>p.conn).length,max:MAXP,pub:r.pub,host:r.host&&r.players.get(r.host)?r.players.get(r.host).name:'',game:r.game?r.game.ph:'idle',area:r.area}}
 function publicList(){return[...rooms.values()].filter(r=>r.pub&&roomInfo(r).n>0).map(roomInfo).sort((a,b)=>b.n-a.n).slice(0,40)}
-function pubPlayer(c){return{id:c.id,name:c.name,look:c.look,sport:c.sport,gear:c.gear,stats:c.stats,rating:Math.round(prof(c.pid,c.name).rating),away:!c.conn}}
+function pubPlayer(c){return{id:c.id,name:c.name,look:c.look,eq:c.eq||{},sport:c.sport,gear:c.gear,gt:c.gt||'',stats:c.stats,rating:Math.round(prof(c.pid,c.name).rating),away:!c.conn}}
 function bcast(r,o,except){const s=JSON.stringify(o);for(const c of r.players.values())if(c.conn&&c!==except&&!(o.from&&c.blocked.has(o.from)))c.conn.send(s)}
-function newRoom(o,c){const r={code:code(),name:cleanName(o.name||c.name+"'s room"),mode:MODES.includes(o.mode)?o.mode:'free',pub:!!o.pub,players:new Map(),host:null,game:null,area:String(o.area||'').slice(0,12),empty:0};rooms.set(r.code,r);return r}
-function join(r,c){if(r.players.get(c.id)===c){/* back after a dropped connection: same place, the others just see them return */c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),back:1});bcast(r,{t:'pu',p:pubPlayer(c)},c);return}
+function newRoom(o,c){const r={code:code(),name:cleanName(o.name||c.name+"'s room"),mode:MODES.includes(o.mode)?o.mode:'free',pub:!!o.pub,players:new Map(),host:null,game:null,area:String(o.area||'').slice(0,12),empty:0,cond:null,clk:null};rooms.set(r.code,r);return r}
+/* lobby conditions: one shared world per room. The host owns wind, waves and weather; the server keeps them and a shared
+   wave clock (a = wave time at server time b, running at speed s), so every player's waves break at the same place and time */
+const CK={wind:[0,40],wave:[0,10],wspd:[.5,2],sx:[0,3],tod:[0,24],sky:[0,3],wdir:[-3.2,3.2]};
+function sanCond(o){const n={};if(o&&typeof o=='object')for(const k in CK){const v=+o[k];if(o[k]!=null&&Number.isFinite(v))n[k]=Math.round(Math.min(CK[k][1],Math.max(CK[k][0],v))*100)/100}return n}
+function clkNow(r){return r.clk?r.clk.a+(Date.now()-r.clk.b)/1000*r.clk.s:0}
+function handOver(r){/* the host left or lost the connection: the longest-connected player still online takes over */const nx=[...r.players.values()].find(p=>p.conn&&p.id!=r.host);if(nx){r.host=nx.id;bcast(r,{t:'host',host:r.host})}}
+function join(r,c){if(r.players.get(c.id)===c){/* back after a dropped connection: same place, the others just see them return */c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),back:1,cond:r.cond,clk:r.clk});bcast(r,{t:'pu',p:pubPlayer(c)},c);return}
  if([...r.players.values()].filter(p=>p.conn).length>=MAXP&&!r.players.has(c.id))return c.conn.send({t:'err',e:'full'});
- leave(c,true);c.room=r;r.players.set(c.id,c);if(!r.host||!r.players.has(r.host))r.host=c.id;r.empty=0;
- c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10)});
+ leave(c,true);c.room=r;r.players.set(c.id,c);if(!r.host||!r.players.has(r.host)||!r.players.get(r.host).conn){const had=r.host!=null;r.host=c.id;if(had)bcast(r,{t:'host',host:r.host},c)}r.empty=0;
+ c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),cond:r.cond,clk:r.clk});
  bcast(r,{t:'pj',p:pubPlayer(c)},c)}
 function leave(c,quiet){const r=c.room;if(!r)return;r.players.delete(c.id);c.room=null;
  if(r.game&&r.game.st)delete r.game.st[c.id];
@@ -83,14 +91,20 @@ function onMsg(c,txt){let m;try{m=JSON.parse(txt)}catch(e){return}if(!m||typeof 
  const t=Date.now();if(t-c.rw>1000){c.rw=t;c.rn=0}if(++c.rn>40){c.conn.close();return}
  const r=c.room;
  switch(m.t){
-  case 'st':if(r&&Array.isArray(m.s)&&m.s.length<160&&m.s.every(v=>typeof v=='number'&&isFinite(v)))c.st=m.s,c.stT=t,c.sport=typeof m.sp=='string'?m.sp.slice(0,8):c.sport;break;
+  case 'st':if(r&&Array.isArray(m.s)&&m.s.length<160&&m.s.every(v=>typeof v=='number'&&isFinite(v))){c.st=m.s;c.stT=t;c.stN=(c.stN||0)+1;c.sport=typeof m.sp=='string'?m.sp.slice(0,8):c.sport;c.b=typeof m.b=='string'&&m.b.length<=1200&&/^[A-Za-z0-9+/=]*$/.test(m.b)?m.b:null}break;
   case 'ping':c.conn.send({t:'pong',c:m.c,s:t});break;
   case 'list':c.conn.send({t:'rooms',rooms:publicList(),top:top(10),online:clients.size});break;
   case 'create':{const nr=newRoom(m,c);join(nr,c);break}
+  /* a direct message to one player in the same room (XSURF DUO: invites, the boat's state, the crew's hands) – small and rate-limited */
+  case 'dm':{if(!r)break;const to=r.players.get(+m.to);if(!to||!to.conn||to.id==c.id)break;const now=Date.now();c.dmT=c.dmT&&now-c.dmW<1000?c.dmT+1:(c.dmW=now,1);if(c.dmT>40)break;
+   let d;try{d=JSON.stringify(m.d||{})}catch(e){break}if(d.length>700)break;to.conn.send({t:'dm',from:c.id,k:String(m.k||'').slice(0,8),d:m.d});break}
+  case 'cond':if(r&&r.host==c.id){const n=sanCond(m.c),wt=+m.wt;
+   if(!r.clk)r.clk={a:Number.isFinite(wt)?Math.max(0,Math.min(1e6,wt)):0,b:Date.now(),s:n.wspd||1};else if(n.wspd&&n.wspd!=r.clk.s)r.clk={a:clkNow(r),b:Date.now(),s:n.wspd};
+   r.cond=Object.assign(r.cond||{},n);bcast(r,{t:'cond',c:r.cond,clk:r.clk})}break;
   case 'join':{const q=rooms.get(String(m.code||'').toUpperCase().trim());if(!q)c.conn.send({t:'err',e:'noroom'});else join(q,c);break}
   case 'quick':{let q=publicList().find(x=>x.mode=='free'&&x.n<MAXP);join(q?rooms.get(q.code):newRoom({mode:'free',pub:true,name:'Free ride'},c),c);break}
   case 'leave':leave(c);c.conn.send({t:'left'});break;
-  case 'prof':c.name=cleanName(m.name);c.look=sanLook(m.look);c.gear=String(m.gear||'').slice(0,40);c.stats=sanStats(m.stats);if(r)bcast(r,{t:'pu',p:pubPlayer(c)});break;
+  case 'prof':c.name=cleanName(m.name);c.look=sanLook(m.look);if(m.eq)c.eq=sanEq(m.eq);c.gear=String(m.gear||'').slice(0,40);c.gt=String(m.gt||'').replace(/[<>&"'\x60\\]/g,'').slice(0,60);c.stats=sanStats(m.stats);if(r)bcast(r,{t:'pu',p:pubPlayer(c)});break;
   case 'emote':if(r&&Number.isInteger(m.k)&&m.k>=0&&m.k<EMOTES)bcast(r,{t:'emote',from:c.id,k:m.k},null);break;
   case 'msg':if(r&&Number.isInteger(m.k)&&m.k>=0&&m.k<QUICK)bcast(r,{t:'msg',from:c.id,k:m.k},null);break;
   case 'ev':if(r&&typeof m.n=='string')bcast(r,{t:'ev',from:c.id,n:m.n.replace(/[<>&"'\x60\\]/g,'').slice(0,40),s:+m.s||0},c);
@@ -104,11 +118,15 @@ function onMsg(c,txt){let m;try{m=JSON.parse(txt)}catch(e){return}if(!m||typeof 
   case 'report':if(Number.isInteger(m.id)){const o=r&&r.players.get(m.id);const line=JSON.stringify({t:new Date().toISOString(),room:r&&r.code,by:{id:c.id,name:c.name},who:{id:m.id,name:o&&o.name},why:String(m.why||'').slice(0,20)})+'\n';
    fs.appendFile(path.join(DATA,'reports.log'),line,()=>{});console.log('REPORT',line.trim());c.conn.send({t:'reported'})}break;
  }}
-function sanLook(l){const o={};if(l&&typeof l=='object')for(const k of['c1','c2','c3','sh','skin','hair','hairC','helmC'])if(typeof l[k]=='string'&&/^#?[0-9a-z]{1,12}$/i.test(l[k]))o[k]=l[k];if(l&&typeof l.helmet=='boolean')o.helmet=l.helmet;return o}
+function sanLook(l){const o={};let n=0;if(l&&typeof l=='object')for(const k in l){if(++n>40)break;if(!/^[a-zA-Z0-9]{1,12}$/.test(k))continue;const v=l[k];
+  if(typeof v=='boolean')o[k]=v;else if(typeof v=='number'&&isFinite(v))o[k]=Math.max(-1e6,Math.min(1e6,v));else if(typeof v=='string'&&/^#?[0-9a-zA-Z_-]{1,16}$/.test(v))o[k]=v}return o}
+/* the gear in use: sport, its selection and the classic gear indexes – small integers only */
+function sanEq(e){const o={};if(!e||typeof e!='object')return o;if(typeof e.sp=='string'&&/^[a-z]{1,8}$/.test(e.sp))o.sp=e.sp;
+ for(const f of['sel','c']){const v=e[f];if(!v||typeof v!='object')continue;const r={};let n=0;for(const k in v){if(++n>24)break;if(/^[a-zA-Z0-9]{1,12}$/.test(k)&&Number.isFinite(v[k]))r[k]=Math.max(-1e4,Math.min(1e4,Math.round(v[k])))}o[f]=r}return o}
 function sanStats(s){const o={};if(s&&typeof s=='object')for(const k of['rides','tricks','best','wins','km'])if(Number.isFinite(+s[k]))o[k]=Math.max(0,Math.min(1e9,+s[k]));return o}
 /* ---------------- the relay: 15 times a second, everyone's latest state to everyone in the room ---------------- */
 setInterval(()=>{const now=Date.now();
- for(const r of rooms.values()){gameTick(r);const S=[];for(const c of r.players.values())if(c.st&&now-c.stT<3000)S.push([c.id,c.st,c.sport]);
+ for(const r of rooms.values()){gameTick(r);const S=[];for(const c of r.players.values())if(c.st&&now-c.stT<3000&&c.stR!==c.stN){c.stR=c.stN;S.push(c.b?[c.id,c.st,c.sport,c.b]:[c.id,c.st,c.sport])}
   if(S.length){const msg=JSON.stringify({t:'S',ts:now,s:S});for(const c of r.players.values())if(c.conn)c.conn.send(msg)}
   if(r.players.size==0&&r.empty&&now-r.empty>KEEP)rooms.delete(r.code)}
  /* players who dropped: their place is kept for a minute for a reconnect */
@@ -135,5 +153,5 @@ srv.on('upgrade',(q,sock)=>{if(!(q.url||'').startsWith('/ws')||(q.headers.upgrad
   if(old&&!old.conn){c=old;c.conn=conn;c.gone=0}else{const token=crypto.randomBytes(12).toString('hex');c={id:seq++,token,pid:String(m.pid||token).slice(0,40),name:cleanName(m.name),look:sanLook(m.look),gear:'',sport:'',stats:sanStats(m.stats),st:null,stT:0,room:null,conn,blocked:new Set(),rw:0,rn:0,gone:0};clients.set(token,c)}
   conn.send({t:'welcome',id:c.id,token:c.token,ver:VER,resumed:!!old,room:c.room?c.room.code:null});
   if(c.room)join(c.room,c);else if(m.room){const q=rooms.get(String(m.room).toUpperCase());if(q)join(q,c)}};
- conn.onclose=()=>{if(!c)return;c.conn=null;c.gone=Date.now();if(c.room)bcast(c.room,{t:'pa',id:c.id})}});
+ conn.onclose=()=>{if(!c)return;c.conn=null;c.gone=Date.now();if(c.room){bcast(c.room,{t:'pa',id:c.id});if(c.room.host==c.id)handOver(c.room)}}});
 srv.listen(PORT,()=>console.log('XSURF multiplayer server on http://localhost:'+PORT+'  (game at /, socket at /ws)'));
