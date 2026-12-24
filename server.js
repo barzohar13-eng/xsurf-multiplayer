@@ -12,7 +12,7 @@
 const http=require('http'),crypto=require('crypto'),fs=require('fs'),path=require('path');
 const PORT=+process.env.PORT||8080,ROOT=__dirname,PUB=path.join(ROOT,'public'),DATA=path.join(ROOT,'data');
 try{fs.mkdirSync(DATA,{recursive:true})}catch(e){}
-const MAXP=12,TICK=1000/15,KEEP=60000,VER=4;
+const MAXP=12,TICK=1000/15,KEEP=60000,VER=6;
 const MODES=['free','race','trick','surf'];
 const QUICK=16,EMOTES=10;        /* number of preset messages / emotes the client knows */
 /* ---------------- players' profiles: rating and wins (persisted) ---------------- */
@@ -33,12 +33,14 @@ function frame(str){const b=Buffer.from(str),n=b.length;let h;if(n<126){h=Buffer
 class Conn{constructor(sock){this.s=sock;this.buf=Buffer.alloc(0);this.frag=null;this.open=true;this.onmsg=null;this.onclose=null;this.last=Date.now();
   sock.on('data',d=>this.data(d));sock.on('close',()=>this.end());sock.on('error',()=>this.end());sock.setNoDelay(true)}
  data(d){this.buf=Buffer.concat([this.buf,d]);if(this.buf.length>1<<20){this.close();return}
-  while(this.buf.length>=2){const b0=this.buf[0],b1=this.buf[1],op=b0&15,fin=b0&128,mask=b1&128;let len=b1&127,o=2;
+  while(this.open&&this.buf.length>=2){const b0=this.buf[0],b1=this.buf[1],op=b0&15,fin=b0&128,mask=b1&128;let len=b1&127,o=2;
    if(len==126){if(this.buf.length<4)return;len=this.buf.readUInt16BE(2);o=4}else if(len==127){if(this.buf.length<10)return;len=Number(this.buf.readBigUInt64BE(2));o=10}
    if(len>65536){this.close();return}if(!mask){this.close();return}if(this.buf.length<o+4+len)return;const k=this.buf.slice(o,o+4),p=Buffer.from(this.buf.slice(o+4,o+4+len));this.buf=this.buf.slice(o+4+len);
    for(let i=0;i<p.length;i++)p[i]^=k[i&3];this.last=Date.now();
    if(op==8){this.close();return}if(op==9){this.raw(Buffer.concat([Buffer.from([0x8a,p.length]),p]));continue}if(op==10)continue;
-   if(op==1||op==2){if(fin){this.onmsg&&this.onmsg(p.toString())}else this.frag=[p]}else if(op==0&&this.frag){this.frag.push(p);if(fin){const m=Buffer.concat(this.frag).toString();this.frag=null;this.onmsg&&this.onmsg(m)}}}}
+   if(op==1||op==2){if(fin){this.msg(p.toString())}else this.frag=[p]}else if(op==0&&this.frag){this.frag.push(p);if(this.frag.length>64){this.close();return}if(fin){const m=Buffer.concat(this.frag).toString();this.frag=null;this.msg(m)}}}}
+ /* one bad message must never take the server down for everybody */
+ msg(t){if(!this.open||!this.onmsg)return;try{this.onmsg(t)}catch(e){console.error('message error',e)}}
  raw(b){if(this.open)try{this.s.write(b)}catch(e){}}
  send(o){if(this.open)this.raw(frame(typeof o=='string'?o:JSON.stringify(o)))}
  close(){if(this.open){try{this.s.write(Buffer.from([0x88,0]))}catch(e){}try{this.s.end()}catch(e){}}this.end()}
@@ -62,7 +64,9 @@ function join(r,c){if(r.players.get(c.id)===c){/* back after a dropped connectio
  if([...r.players.values()].filter(p=>p.conn).length>=MAXP&&!r.players.has(c.id))return c.conn.send({t:'err',e:'full'});
  leave(c,true);c.room=r;r.players.set(c.id,c);if(!r.host||!r.players.has(r.host)||!r.players.get(r.host).conn){const had=r.host!=null;r.host=c.id;if(had)bcast(r,{t:'host',host:r.host},c)}r.empty=0;
  c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),cond:r.cond,clk:r.clk});
- bcast(r,{t:'pj',p:pubPlayer(c)},c)}
+ bcast(r,{t:'pj',p:pubPlayer(c)},c);
+ /* gear built in the workshop: the recipes of those already here, and mine for them */
+ for(const p of r.players.values())if(p!==c&&p.bld)c.conn.send({t:'bld',id:p.id,b:p.bld});if(c.bld)bcast(r,{t:'bld',id:c.id,b:c.bld},c)}
 function leave(c,quiet){const r=c.room;if(!r)return;r.players.delete(c.id);c.room=null;
  if(r.game&&r.game.st)delete r.game.st[c.id];
  if(r.host==c.id){const nx=[...r.players.values()].find(p=>p.conn);r.host=nx?nx.id:null}
@@ -86,7 +90,7 @@ function finish(r){const g=r.game;g.ph='done';g.tEnd=Date.now();const ids=Object
  const order=ids.map(id=>r.players.get(+id)).filter(Boolean);if(order.length>1){const dr=rate(order,g.kind=='race'?'race':g.kind=='trick'?'battle':'heat');g.res.forEach((q,i)=>q.dr=dr[i]||0)}
  bcast(r,{t:'game',g,top:top(10)})}
 /* ---------------- messages ---------------- */
-function onMsg(c,txt){let m;try{m=JSON.parse(txt)}catch(e){return}if(!m||typeof m!='object')return;
+function onMsg(c,txt){let m;try{m=JSON.parse(txt)}catch(e){return}if(!m||typeof m!='object'||!c.conn)return;/* the connection may already be closed: more messages of the same packet are still on their way */
  /* rate limit: 40 messages per second, more and the connection is dropped */
  const t=Date.now();if(t-c.rw>1000){c.rw=t;c.rn=0}if(++c.rn>40){c.conn.close();return}
  const r=c.room;
@@ -101,10 +105,15 @@ function onMsg(c,txt){let m;try{m=JSON.parse(txt)}catch(e){return}if(!m||typeof 
   case 'cond':if(r&&r.host==c.id){const n=sanCond(m.c),wt=+m.wt;
    if(!r.clk)r.clk={a:Number.isFinite(wt)?Math.max(0,Math.min(1e6,wt)):0,b:Date.now(),s:n.wspd||1};else if(n.wspd&&n.wspd!=r.clk.s)r.clk={a:clkNow(r),b:Date.now(),s:n.wspd};
    r.cond=Object.assign(r.cond||{},n);bcast(r,{t:'cond',c:r.cond,clk:r.clk})}break;
-  case 'join':{const q=rooms.get(String(m.code||'').toUpperCase().trim());if(!q)c.conn.send({t:'err',e:'noroom'});else join(q,c);break}
+  case 'join':{const q=rooms.get(String(m.code||'').toUpperCase().trim());if(q)join(q,c);
+   /* right after a restart the players of a room come back one by one with its code: the first one opens it again */
+   else if(m.re&&process.uptime()<900&&/^[A-HJ-NP-Z2-9]{5}$/.test(String(m.code||''))){const r=newRoom({name:m.re.name,mode:m.re.mode,pub:!!m.re.pub},c);rooms.delete(r.code);r.code=m.code;rooms.set(r.code,r);join(r,c)}
+   else c.conn.send({t:'err',e:'noroom'});break}
   case 'quick':{let q=publicList().find(x=>x.mode=='free'&&x.n<MAXP);join(q?rooms.get(q.code):newRoom({mode:'free',pub:true,name:'Free ride'},c),c);break}
   case 'leave':leave(c);c.conn.send({t:'left'});break;
   case 'prof':c.name=cleanName(m.name);c.look=sanLook(m.look);if(m.eq)c.eq=sanEq(m.eq);c.gear=String(m.gear||'').slice(0,40);c.gt=String(m.gt||'').replace(/[<>&"'\x60\\]/g,'').slice(0,60);c.stats=sanStats(m.stats);if(r)bcast(r,{t:'pu',p:pubPlayer(c)});break;
+  /* workshop gear in use: small recipes (numbers, colours, two small pictures), sent when it changes */
+  case 'bld':{if(c.bldT&&t-c.bldT<400)break;c.bldT=t;c.bld=sanBld(m.b);if(r)bcast(r,{t:'bld',id:c.id,b:c.bld||{}},c);break}
   case 'emote':if(r&&Number.isInteger(m.k)&&m.k>=0&&m.k<EMOTES)bcast(r,{t:'emote',from:c.id,k:m.k},null);break;
   case 'msg':if(r&&Number.isInteger(m.k)&&m.k>=0&&m.k<QUICK)bcast(r,{t:'msg',from:c.id,k:m.k},null);break;
   case 'ev':if(r&&typeof m.n=='string')bcast(r,{t:'ev',from:c.id,n:m.n.replace(/[<>&"'\x60\\]/g,'').slice(0,40),s:+m.s||0},c);
@@ -123,6 +132,8 @@ function sanLook(l){const o={};let n=0;if(l&&typeof l=='object')for(const k in l
 /* the gear in use: sport, its selection and the classic gear indexes – small integers only */
 function sanEq(e){const o={};if(!e||typeof e!='object')return o;if(typeof e.sp=='string'&&/^[a-z]{1,8}$/.test(e.sp))o.sp=e.sp;
  for(const f of['sel','c']){const v=e[f];if(!v||typeof v!='object')continue;const r={};let n=0;for(const k in v){if(++n>24)break;if(/^[a-zA-Z0-9]{1,12}$/.test(k)&&Number.isFinite(v[k]))r[k]=Math.max(-1e4,Math.min(1e4,Math.round(v[k])))}o[f]=r}return o}
+function sanBld(b){if(!b||typeof b!='object')return null;const o={};let n=0;for(const k in b){if(n>=6)break;const v=b[k];if(!/^(c|sel)\.[a-z]{1,8}$/.test(k)||!v||typeof v!='object'||!/^[a-z0-9]{1,24}$/i.test(String(v.id))||!/^[a-z]{1,8}$/.test(String(v.k)))continue;
+  let d;try{d=JSON.stringify(v.d)}catch(e){continue}if(!d||d.length>4096||/[<>]/.test(d))continue;const q={id:String(v.id),k:String(v.k),d:v.d};if(v.p&&typeof v.p=='object'){const p={};for(const s of['deck','bot'])if(typeof v.p[s]=='string'&&v.p[s].length<16000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(v.p[s]))p[s]=v.p[s];q.p=p}o[k]=q;n++}return n?o:null}
 function sanStats(s){const o={};if(s&&typeof s=='object')for(const k of['rides','tricks','best','wins','km'])if(Number.isFinite(+s[k]))o[k]=Math.max(0,Math.min(1e9,+s[k]));return o}
 /* ---------------- the relay: 15 times a second, everyone's latest state to everyone in the room ---------------- */
 setInterval(()=>{const now=Date.now();
@@ -137,7 +148,8 @@ setInterval(()=>{const now=Date.now();for(const c of clients.values())if(c.conn)
 const TYPES={'.html':'text/html; charset=utf-8','.js':'text/javascript','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.css':'text/css','.ico':'image/x-icon'};
 /* the game: public/index.html, or any XSURF*.html put in public/ or next to server.js */
 function gameFile(){for(const d of[PUB,ROOT]){try{const l=fs.readdirSync(d).filter(f=>/\.html?$/i.test(f));const f=l.includes('index.html')?'index.html':l.find(f=>/xsurf/i.test(f));if(f)return path.join(d,f)}catch(e){}}return''}
-const srv=http.createServer((q,s)=>{let u=decodeURIComponent((q.url||'/').split('?')[0]);if(u=='/health'){s.writeHead(200,{'content-type':'application/json','access-control-allow-origin':'*','cache-control':'no-store'});s.end(JSON.stringify({ok:true,ver:VER,rooms:rooms.size,online:[...clients.values()].filter(c=>c.conn).length}));return}
+const srv=http.createServer((q,s)=>{let u;try{u=decodeURIComponent((q.url||'/').split('?')[0])}catch(e){/* a broken address (robots send them all the time) */s.writeHead(400,{'content-type':'text/plain'});s.end('bad address');return}
+ if(u=='/health'){s.writeHead(200,{'content-type':'application/json','access-control-allow-origin':'*','cache-control':'no-store'});s.end(JSON.stringify({ok:true,ver:VER,rooms:rooms.size,online:[...clients.values()].filter(c=>c.conn).length}));return}
  if(u=='/'){const g=gameFile();if(g){s.writeHead(200,{'content-type':TYPES['.html'],'cache-control':'no-cache'});fs.createReadStream(g).pipe(s);return}u='/index.html'}const f=path.normalize(path.join(PUB,u));if(!f.startsWith(PUB)){s.writeHead(403);s.end();return}
  fs.readFile(f,(e,b)=>{if(e){if(u=='/index.html'){const g=process.env.GAME_URL;if(g&&/^https?:\/\//.test(g)){s.writeHead(302,{location:g});s.end();return}
    s.writeHead(200,{'content-type':'text/html; charset=utf-8'});s.end('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>XSURF multiplayer</title><body style="font:16px system-ui;background:#06202c;color:#dff;padding:24px"><h2>🌊 XSURF multiplayer server is running</h2><p>Players online: '+[...clients.values()].filter(c=>c.conn).length+' · Rooms: '+rooms.size+'</p><p>Open the game and press 🌐 MULTIPLAYER.</p>');return}
@@ -150,8 +162,12 @@ srv.on('upgrade',(q,sock)=>{if(!(q.url||'').startsWith('/ws')||(q.headers.upgrad
   /* first message: hello {name, pid, token, look} — a known token resumes the same player in the same room */
   let m;try{m=JSON.parse(txt)}catch(e){return conn.close()}if(!m||m.t!='hello')return conn.close();
   const old=m.token&&clients.get(m.token);
+  /* the same player is back while the old line still hangs (a phone that changed networks): the silent old line is closed, no double rider */
+  if(old&&old.conn&&Date.now()-old.conn.last>3000){const o=old.conn;o.onclose=null;old.conn=null;old.gone=Date.now();o.close()}
   if(old&&!old.conn){c=old;c.conn=conn;c.gone=0}else{const token=crypto.randomBytes(12).toString('hex');c={id:seq++,token,pid:String(m.pid||token).slice(0,40),name:cleanName(m.name),look:sanLook(m.look),gear:'',sport:'',stats:sanStats(m.stats),st:null,stT:0,room:null,conn,blocked:new Set(),rw:0,rn:0,gone:0};clients.set(token,c)}
   conn.send({t:'welcome',id:c.id,token:c.token,ver:VER,resumed:!!old,room:c.room?c.room.code:null});
   if(c.room)join(c.room,c);else if(m.room){const q=rooms.get(String(m.room).toUpperCase());if(q)join(q,c)}};
  conn.onclose=()=>{if(!c)return;c.conn=null;c.gone=Date.now();if(c.room){bcast(c.room,{t:'pa',id:c.id});if(c.room.host==c.id)handOver(c.room)}}});
+srv.on('clientError',(e,k)=>{try{k.destroy()}catch(x){}});
+process.on('uncaughtException',e=>console.error('kept running after',e));
 srv.listen(PORT,()=>console.log('XSURF multiplayer server on http://localhost:'+PORT+'  (game at /, socket at /ws)'));
