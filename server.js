@@ -13,6 +13,9 @@ const http=require('http'),crypto=require('crypto'),fs=require('fs'),path=requir
 const PORT=+process.env.PORT||8080,ROOT=__dirname,PUB=path.join(ROOT,'public'),DATA=path.join(ROOT,'data');
 try{fs.mkdirSync(DATA,{recursive:true})}catch(e){}
 const MAXP=12,TICK=1000/15,KEEP=60000,VER=6;
+/* a room whose last player lost the connection (a phone in a pocket) waits this long for them and for their invite links;
+   MAXE = most empty rooms kept at once */
+const KEEPD=600000,MAXE=200;
 const MODES=['free','race','trick','surf'];
 const QUICK=16,EMOTES=10;        /* number of preset messages / emotes the client knows */
 /* ---------------- players' profiles: rating and wins (persisted) ---------------- */
@@ -25,9 +28,11 @@ function top(n){return Object.entries(DB).map(([id,p])=>({name:p.name,rating:Mat
 function rate(order,kind){const ps=order.map(c=>prof(c.pid,c.name));ps.forEach((p,i)=>{p[kind+'s']=(p[kind+'s']||0)+1;if(i==0&&order.length>1)p[kind+'Wins']=(p[kind+'Wins']||0)+1});
  const d=new Array(ps.length).fill(0);for(let i=0;i<ps.length;i++)for(let j=i+1;j<ps.length;j++){const e=1/(1+Math.pow(10,(ps[j].rating-ps[i].rating)/400)),k=24/Math.max(1,ps.length-1);d[i]+=k*(1-e);d[j]-=k*(1-e)}
  ps.forEach((p,i)=>p.rating+=d[i]);dirty=true;return ps.map((p,i)=>Math.round(d[i]))}
-/* ---------------- names: printable, short, and a small blocklist ---------------- */
+/* ---------------- names: printable, short, and a small blocklist ----------------
+   never < > & " ` or \. An apostrophe is fine (O'Brien, Dana's room): every client, old ones too, escapes names before they go
+   into HTML. The blocklist is checked without apostrophes, so they cannot hide a word */
 const BAD=['fuck','shit','bitch','cunt','nigg','fag','whore','slut','dick','pussy','זונה','שרמוטה','מניאק','קוקסינל','בן זונה'];
-function cleanName(s){s=String(s||'').replace(/[\u0000-\u001f\u007f<>&"'\x60\\]/g,'').replace(/\s+/g,' ').trim().slice(0,16);const l=s.toLowerCase();if(!s||BAD.some(b=>l.includes(b)))s='Surfer'+(100+Math.floor(Math.random()*900));return s}
+function cleanName(s){s=String(s||'').replace(/[\u0000-\u001f\u007f<>&"\x60\\]/g,'').replace(/\s+/g,' ').trim().slice(0,16);const l=s.toLowerCase().replace(/['’]/g,'');if(!l.trim()||BAD.some(b=>l.includes(b)))s='Surfer'+(100+Math.floor(Math.random()*900));return s}
 /* ---------------- WebSocket (RFC 6455) without packages ---------------- */
 function accept(key){return crypto.createHash('sha1').update(key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')}
 function frame(str){const b=Buffer.from(str),n=b.length;let h;if(n<126){h=Buffer.from([0x81,n])}else if(n<65536){h=Buffer.alloc(4);h[0]=0x81;h[1]=126;h.writeUInt16BE(n,2)}else{h=Buffer.alloc(10);h[0]=0x81;h[1]=127;h.writeBigUInt64BE(BigInt(n),2)}return Buffer.concat([h,b])}
@@ -51,10 +56,12 @@ const rooms=new Map(),clients=new Map();let seq=1;
 const AL='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 function code(){let c;do{c='';for(let i=0;i<5;i++)c+=AL[Math.floor(Math.random()*AL.length)]}while(rooms.has(c));return c}
 function roomInfo(r){return{code:r.code,name:r.name,mode:r.mode,n:[...r.players.values()].filter(p=>p.conn).length,max:MAXP,pub:r.pub,host:r.host&&r.players.get(r.host)?r.players.get(r.host).name:'',game:r.game?r.game.ph:'idle',area:r.area}}
-function publicList(){return[...rooms.values()].filter(r=>r.pub&&roomInfo(r).n>0).map(roomInfo).sort((a,b)=>b.n-a.n).slice(0,40)}
+/* rooms with someone connected: empty ones that are only kept do not count */
+function active(){return[...rooms.values()].filter(r=>roomInfo(r).n>0)}
+function publicList(){return active().filter(r=>r.pub).map(roomInfo).sort((a,b)=>b.n-a.n).slice(0,40)}
 function pubPlayer(c){return{id:c.id,name:c.name,look:c.look,eq:c.eq||{},sport:c.sport,gear:c.gear,gt:c.gt||'',stats:c.stats,rating:Math.round(prof(c.pid,c.name).rating),away:!c.conn}}
 function bcast(r,o,except){const s=JSON.stringify(o);for(const c of r.players.values())if(c.conn&&c!==except&&!(o.from&&c.blocked.has(o.from)))c.conn.send(s)}
-function newRoom(o,c){const r={code:code(),name:cleanName(o.name||c.name+"'s room"),mode:MODES.includes(o.mode)?o.mode:'free',pub:!!o.pub,players:new Map(),host:null,game:null,area:String(o.area||'').slice(0,12),empty:0,cond:null,clk:null};rooms.set(r.code,r);return r}
+function newRoom(o,c){const r={code:code(),name:cleanName(o.name||c.name+"'s room"),mode:MODES.includes(o.mode)?o.mode:'free',pub:!!o.pub,players:new Map(),host:null,game:null,area:String(o.area||'').slice(0,12),empty:0,lost:false,cond:null,clk:null};rooms.set(r.code,r);return r}
 /* lobby conditions: one shared world per room. The host owns wind, waves and weather; the server keeps them and a shared
    wave clock (a = wave time at server time b, running at speed s), so every player's waves break at the same place and time */
 const CK={wind:[0,40],wave:[0,10],wspd:[.5,2],sx:[0,3],tod:[0,24],sky:[0,3],wdir:[-3.2,3.2]};
@@ -63,7 +70,7 @@ function clkNow(r){return r.clk?r.clk.a+(Date.now()-r.clk.b)/1000*r.clk.s:0}
 function handOver(r){/* the host left or lost the connection: the longest-connected player still online takes over */const nx=[...r.players.values()].find(p=>p.conn&&p.id!=r.host);if(nx){r.host=nx.id;bcast(r,{t:'host',host:r.host})}}
 function join(r,c){if(r.players.get(c.id)===c){/* back after a dropped connection: same place, the others just see them return */c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),back:1,cond:r.cond,clk:r.clk});bcast(r,{t:'pu',p:pubPlayer(c)},c);return}
  if([...r.players.values()].filter(p=>p.conn).length>=MAXP&&!r.players.has(c.id))return c.conn.send({t:'err',e:'full'});
- leave(c);c.room=r;r.players.set(c.id,c);if(!r.host||!r.players.has(r.host)||!r.players.get(r.host).conn){const had=r.host!=null;r.host=c.id;if(had)bcast(r,{t:'host',host:r.host},c)}r.empty=0;
+ leave(c);c.room=r;r.players.set(c.id,c);if(!r.host||!r.players.has(r.host)||!r.players.get(r.host).conn){const had=r.host!=null;r.host=c.id;if(had)bcast(r,{t:'host',host:r.host},c)}r.empty=0;r.lost=false;
  c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),cond:r.cond,clk:r.clk});
  bcast(r,{t:'pj',p:pubPlayer(c)},c);
  /* gear built in the workshop: the recipes of those already here, and mine for them */
@@ -71,7 +78,11 @@ function join(r,c){if(r.players.get(c.id)===c){/* back after a dropped connectio
 function leave(c){const r=c.room;if(!r)return;r.players.delete(c.id);c.room=null;
  if(r.game&&r.game.st)delete r.game.st[c.id];
  if(r.host==c.id){const nx=[...r.players.values()].find(p=>p.conn);r.host=nx?nx.id:null}
- bcast(r,{t:'pl',id:c.id,host:r.host});if(r.players.size==0)r.empty=Date.now()}
+ bcast(r,{t:'pl',id:c.id,host:r.host});if(r.players.size==0){r.game=null;/* nobody left to compete; a player with a short break still has a place, so the game goes on for them */r.empty=c.conn?Date.now():c.gone;r.lost=!c.conn}}
+/* empty rooms: closed a minute after everyone left, ten minutes after the last one was disconnected; too many at once: those
+   left on purpose go first, then the ones empty the longest. A room with a player in it is never touched */
+function sweep(now){const E=[];for(const r of rooms.values())if(r.players.size==0&&r.empty){if(now-r.empty>(r.lost?KEEPD:KEEP))rooms.delete(r.code);else E.push(r)}
+ if(E.length>MAXE)for(const r of E.sort((a,b)=>a.lost-b.lost||a.empty-b.empty).slice(0,E.length-MAXE))rooms.delete(r.code)}
 /* ---------------- games: race, trick battle, surf competition ---------------- */
 const DUR={race:600,trick:180,surf:240};
 function startGame(r,o){const active=[...r.players.values()].filter(p=>p.conn);if(!active.length)return;
@@ -139,10 +150,9 @@ function sanStats(s){const o={};if(s&&typeof s=='object')for(const k of['rides',
 /* ---------------- the relay: 15 times a second, everyone's latest state to everyone in the room ---------------- */
 setInterval(()=>{const now=Date.now();
  for(const r of rooms.values()){gameTick(r);const S=[];for(const c of r.players.values())if(c.st&&now-c.stT<3000&&c.stR!==c.stN){c.stR=c.stN;S.push(c.b?[c.id,c.st,c.sport,c.b]:[c.id,c.st,c.sport])}
-  if(S.length){const msg=JSON.stringify({t:'S',ts:now,s:S});for(const c of r.players.values())if(c.conn)c.conn.send(msg)}
-  if(r.players.size==0&&r.empty&&now-r.empty>KEEP)rooms.delete(r.code)}
+  if(S.length){const msg=JSON.stringify({t:'S',ts:now,s:S});for(const c of r.players.values())if(c.conn)c.conn.send(msg)}}
  /* players who dropped: their place is kept for a minute for a reconnect */
- for(const c of clients.values())if(!c.conn&&now-c.gone>KEEP){clients.delete(c.token);if(c.room){const r=c.room;leave(c);if(r.players.size==0)r.empty=now}}},TICK);
+ for(const c of clients.values())if(!c.conn&&now-c.gone>KEEP){clients.delete(c.token);leave(c)}sweep(now)},TICK);
 /* idle connections: ping every 20 s, drop after 45 s of silence */
 setInterval(()=>{const now=Date.now();for(const c of clients.values())if(c.conn){if(now-c.conn.last>45000)c.conn.close();else c.conn.raw(Buffer.from([0x89,0]))}},20000);
 /* ---------------- HTTP: the game and the socket ---------------- */
@@ -150,10 +160,10 @@ const TYPES={'.html':'text/html; charset=utf-8','.js':'text/javascript','.json':
 /* the game: public/index.html, or any XSURF*.html put in public/ or next to server.js */
 function gameFile(){for(const d of[PUB,ROOT]){try{const l=fs.readdirSync(d).filter(f=>/\.html?$/i.test(f));const f=l.includes('index.html')?'index.html':l.find(f=>/xsurf/i.test(f));if(f)return path.join(d,f)}catch(e){}}return''}
 const srv=http.createServer((q,s)=>{let u;try{u=decodeURIComponent((q.url||'/').split('?')[0])}catch(e){/* a broken address (robots send them all the time) */s.writeHead(400,{'content-type':'text/plain'});s.end('bad address');return}
- if(u=='/health'){s.writeHead(200,{'content-type':'application/json','access-control-allow-origin':'*','cache-control':'no-store'});s.end(JSON.stringify({ok:true,ver:VER,rooms:rooms.size,online:[...clients.values()].filter(c=>c.conn).length}));return}
+ if(u=='/health'){s.writeHead(200,{'content-type':'application/json','access-control-allow-origin':'*','cache-control':'no-store'});s.end(JSON.stringify({ok:true,ver:VER,rooms:active().length,online:[...clients.values()].filter(c=>c.conn).length}));return}
  if(u=='/'){const g=gameFile();if(g){s.writeHead(200,{'content-type':TYPES['.html'],'cache-control':'no-cache'});fs.createReadStream(g).pipe(s);return}u='/index.html'}const f=path.normalize(path.join(PUB,u));if(!f.startsWith(PUB)){s.writeHead(403);s.end();return}
  fs.readFile(f,(e,b)=>{if(e){if(u=='/index.html'){const g=process.env.GAME_URL;if(g&&/^https?:\/\//.test(g)){s.writeHead(302,{location:g});s.end();return}
-   s.writeHead(200,{'content-type':'text/html; charset=utf-8'});s.end('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>XSURF multiplayer</title><body style="font:16px system-ui;background:#06202c;color:#dff;padding:24px"><h2>🌊 XSURF multiplayer server is running</h2><p>Players online: '+[...clients.values()].filter(c=>c.conn).length+' · Rooms: '+rooms.size+'</p><p>Open the game and press 🌐 MULTIPLAYER.</p>');return}
+   s.writeHead(200,{'content-type':'text/html; charset=utf-8'});s.end('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>XSURF multiplayer</title><body style="font:16px system-ui;background:#06202c;color:#dff;padding:24px"><h2>🌊 XSURF multiplayer server is running</h2><p>Players online: '+[...clients.values()].filter(c=>c.conn).length+' · Rooms: '+active().length+'</p><p>Open the game and press 🌐 MULTIPLAYER.</p>');return}
   s.writeHead(404);s.end('not found');return}s.writeHead(200,{'content-type':TYPES[path.extname(f)]||'application/octet-stream','cache-control':'no-cache'});s.end(b)})});
 srv.on('upgrade',(q,sock)=>{if(!(q.url||'').startsWith('/ws')||(q.headers.upgrade||'').toLowerCase()!='websocket'){sock.destroy();return}
  const key=q.headers['sec-websocket-key'];if(!key){sock.destroy();return}
@@ -167,7 +177,7 @@ srv.on('upgrade',(q,sock)=>{if(!(q.url||'').startsWith('/ws')||(q.headers.upgrad
   if(old&&old.conn&&Date.now()-old.conn.last>3000){const o=old.conn;o.onclose=null;old.conn=null;old.gone=Date.now();o.close()}
   if(old&&!old.conn){c=old;c.conn=conn;c.gone=0}else{const token=crypto.randomBytes(12).toString('hex');c={id:seq++,token,pid:String(m.pid||token).slice(0,40),name:cleanName(m.name),look:sanLook(m.look),gear:'',sport:'',stats:sanStats(m.stats),st:null,stT:0,room:null,conn,blocked:new Set(),rw:0,rn:0,gone:0};clients.set(token,c)}
   conn.send({t:'welcome',id:c.id,token:c.token,ver:VER,resumed:!!old,room:c.room?c.room.code:null});
-  if(c.room)join(c.room,c);else if(m.room){const q=rooms.get(String(m.room).toUpperCase());if(q)join(q,c)}};
+  if(c.room)join(c.room,c);else if(m.room){const q=rooms.get(String(m.room).toUpperCase().trim());if(q)join(q,c);else conn.send({t:'err',e:'noroom'})}};
  conn.onclose=()=>{if(!c)return;c.conn=null;c.gone=Date.now();if(c.room){bcast(c.room,{t:'pa',id:c.id});if(c.room.host==c.id)handOver(c.room)}}});
 srv.on('clientError',(e,k)=>{try{k.destroy()}catch(x){}});
 process.on('uncaughtException',e=>console.error('kept running after',e));
