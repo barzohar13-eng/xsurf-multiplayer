@@ -16,7 +16,8 @@ const MAXP=12,TICK=1000/15,KEEP=60000,VER=6;
 const MODES=['free','race','trick','surf'];
 const QUICK=16,EMOTES=10;        /* number of preset messages / emotes the client knows */
 /* ---------------- players' profiles: rating and wins (persisted) ---------------- */
-let DB={};try{DB=JSON.parse(fs.readFileSync(path.join(DATA,'players.json'),'utf8'))}catch(e){}
+/* no prototype: a player id such as "__proto__" or "constructor" is a key like any other */
+const DB=Object.create(null);try{Object.assign(DB,JSON.parse(fs.readFileSync(path.join(DATA,'players.json'),'utf8')))}catch(e){}
 let dirty=false;setInterval(()=>{if(!dirty)return;dirty=false;fs.writeFile(path.join(DATA,'players.json'),JSON.stringify(DB),()=>{})},10000);
 function prof(pid,name){let p=DB[pid];if(!p)p=DB[pid]={name,rating:1000,races:0,raceWins:0,battles:0,battleWins:0,heats:0,heatWins:0,best:0};p.name=name;return p}
 function top(n){return Object.entries(DB).map(([id,p])=>({name:p.name,rating:Math.round(p.rating),wins:p.raceWins+p.battleWins+p.heatWins})).sort((a,b)=>b.rating-a.rating).slice(0,n)}
@@ -62,15 +63,15 @@ function clkNow(r){return r.clk?r.clk.a+(Date.now()-r.clk.b)/1000*r.clk.s:0}
 function handOver(r){/* the host left or lost the connection: the longest-connected player still online takes over */const nx=[...r.players.values()].find(p=>p.conn&&p.id!=r.host);if(nx){r.host=nx.id;bcast(r,{t:'host',host:r.host})}}
 function join(r,c){if(r.players.get(c.id)===c){/* back after a dropped connection: same place, the others just see them return */c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),back:1,cond:r.cond,clk:r.clk});bcast(r,{t:'pu',p:pubPlayer(c)},c);return}
  if([...r.players.values()].filter(p=>p.conn).length>=MAXP&&!r.players.has(c.id))return c.conn.send({t:'err',e:'full'});
- leave(c,true);c.room=r;r.players.set(c.id,c);if(!r.host||!r.players.has(r.host)||!r.players.get(r.host).conn){const had=r.host!=null;r.host=c.id;if(had)bcast(r,{t:'host',host:r.host},c)}r.empty=0;
+ leave(c);c.room=r;r.players.set(c.id,c);if(!r.host||!r.players.has(r.host)||!r.players.get(r.host).conn){const had=r.host!=null;r.host=c.id;if(had)bcast(r,{t:'host',host:r.host},c)}r.empty=0;
  c.conn.send({t:'joined',room:roomInfo(r),you:c.id,host:r.host,players:[...r.players.values()].map(pubPlayer),game:r.game,top:top(10),cond:r.cond,clk:r.clk});
  bcast(r,{t:'pj',p:pubPlayer(c)},c);
  /* gear built in the workshop: the recipes of those already here, and mine for them */
  for(const p of r.players.values())if(p!==c&&p.bld)c.conn.send({t:'bld',id:p.id,b:p.bld});if(c.bld)bcast(r,{t:'bld',id:c.id,b:c.bld},c)}
-function leave(c,quiet){const r=c.room;if(!r)return;r.players.delete(c.id);c.room=null;
+function leave(c){const r=c.room;if(!r)return;r.players.delete(c.id);c.room=null;
  if(r.game&&r.game.st)delete r.game.st[c.id];
  if(r.host==c.id){const nx=[...r.players.values()].find(p=>p.conn);r.host=nx?nx.id:null}
- bcast(r,{t:'pl',id:c.id,host:r.host});if(!quiet&&r.players.size==0)r.empty=Date.now()}
+ bcast(r,{t:'pl',id:c.id,host:r.host});if(r.players.size==0)r.empty=Date.now()}
 /* ---------------- games: race, trick battle, surf competition ---------------- */
 const DUR={race:600,trick:180,surf:240};
 function startGame(r,o){const active=[...r.players.values()].filter(p=>p.conn);if(!active.length)return;
